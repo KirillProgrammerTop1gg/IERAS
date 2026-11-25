@@ -29,7 +29,7 @@ python -m pip install -r requirements.txt
 python -m pip check
 ```
 
-Install PyTorch separately using the [official selector](https://pytorch.org/get-started/locally/) for your CPU or CUDA configuration. Check it with `python -c "import torch; print(torch.__version__); print(torch.cuda.is_available())"`. For notebooks, install a kernel with `python -m ipykernel install --user --name ieras --display-name IERAS`, then run `jupyter lab`.
+Install PyTorch separately using the [official selector](https://pytorch.org/get-started/locally/) for your CPU or CUDA configuration. Check it with `python -c "import torch; print(torch.__version__); print(torch.cuda.is_available())"`. For notebooks, install a kernel into the project environment with `python -m ipykernel install --prefix .venv --name ieras --display-name IERAS`, then run `python -m jupyter lab` from the repository root.
 
 Copy `.env.example` to `.env` and adjust `LOG_LEVEL` if needed. Archive endpoints and matching settings are in `configs/archives.toml`. On Windows, set `$env:PYTHONUTF8 = "1"` if the console does not display UTF-8 output correctly.
 
@@ -46,20 +46,22 @@ python -m src.data_collection.pipeline --host TOI-700 --with-simbad --with-eso
 python -m src.database.maintenance counts
 python -m src.database.maintenance manifest
 python -m src.database.maintenance verify
+python -m src.database.maintenance revalidate
+python -m src.database.maintenance repair-mast --host TOI-700 --mission TESS
 python -m pytest
 python -m pytest -m network
 python -m ruff check .
 python -m ruff format --check .
 ```
 
-The access check, pipeline, and network-marked tests require internet access. `--host` must match the NASA Exoplanet Archive `hostname` value, including case and spaces. The pipeline returns exit code 0 on success, 1 for data errors, and 2 for unexpected errors.
+The access check, pipeline, and network-marked tests require internet access. `verify` checks file hashes only; `revalidate` reruns FITS inspection on registered files and refreshes their database status and reports. FITS reports retain counts of non-finite values and quality-flagged cadences; a missing value already marked by a nonzero `QUALITY` flag is not itself a validation warning. `repair-mast` works offline: it removes stored MAST observations and file links that disagree with the verified mission ID, moves affected files under `data/raw/_rejected/`, and regenerates the manifest. `--host` must match the NASA Exoplanet Archive `hostname` value, including case and spaces. The pipeline returns exit code 0 on success, 1 for data errors, and 2 for unexpected errors.
 
 ## End-to-end data flow
 
 1. **NASA Exoplanet Archive:** request a small `pscomppars` sample (20 planets by default), query a missing target separately, and save a response snapshot under `data/metadata/snapshots/`.
-2. **MAST:** find observations for the selected mission. Match TIC, KIC, or EPIC identifiers to the star only if coordinates agree within `radius_arcsec` (5 arcseconds by default).
+2. **MAST:** find observations for the selected mission. Keep only observations with a TIC, KIC, or EPIC identifier whose coordinates agree within `radius_arcsec` (5 arcseconds by default). Pass only those observations to product selection; summarize rejected targets once each.
 3. **Download:** select supported science FITS light curves (LC, LLC, SLC, FAST-LC), up to `max_products_per_target` files (one by default). Store them under `data/raw/<mission>/<target>/` as read-only files.
-4. **FITS validation:** inspect HDUs, time headers, TIME, flux, error, and QUALITY columns. Write a report under `reports/fits_checks/` with `ok`, `warning`, or `error` status.
+4. **FITS validation:** check the primary header's mission ID against the verified archive ID before registration. Move mismatched files under `data/raw/_rejected/`. Inspect accepted HDUs, time headers, TIME, flux, error, and QUALITY columns. Write a report under `reports/fits_checks/` with `ok`, `warning`, or `error` status.
 5. **Checksums:** record each raw file's SHA-256 in the `files` table.
 6. **Optional sources:** add SIMBAD identifiers after coordinate matching and ESO HARPS/ESPRESSO metadata. ESO spectra are not downloaded.
 7. **Manifest:** write `data/metadata/manifest_files.csv` and a run report under `reports/`.

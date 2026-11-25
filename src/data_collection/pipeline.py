@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
+from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -29,20 +31,21 @@ from pathlib import Path
 
 from astropy import units as u
 from astropy.coordinates import SkyCoord
+from astropy.io import fits
 from astropy.table import Table
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from src.data_collection import eso, mast, nasa_archive, simbad
 from src.data_collection.nasa_archive import QueryInfo
 from src.database import repository as repo
 from src.database.db import connect, init_db, utc_now
 from src.database.manifest import export_manifest
-from src.database.schema import Planet
+from src.database.schema import ExternalId, FileRecord, Observation, ParameterMeasurement, Planet
 from src.utils.config import Settings, load_settings
 from src.utils.fits_utils import LightCurveCheck, inspect_lightcurve
 from src.utils.hashing import sha256_file
 from src.utils.logging_setup import get_logger, setup_logging
-from src.utils.paths import ProjectPaths
+from src.utils.paths import ProjectPaths, safe_name
 from src.utils.tables import cell_float, cell_str
 
 NASA_CATALOG = "NASA_HOSTNAME"
@@ -86,7 +89,11 @@ class Stage1Result:
     star_id: int | None = None
     n_planets: int = 0
     snapshot_csv: str | None = None
+    verified_mission_catalog: str | None = None
+    verified_mission_id: str | None = None
     observation_ids: dict[str, int] = field(default_factory=dict)
+    skipped_mast: list[str] = field(default_factory=list)
+    n_skipped_mast: int = 0
     files: list[dict] = field(default_factory=list)
     linked_identifiers: list[str] = field(default_factory=list)
     eso_observations: int = 0
@@ -103,6 +110,17 @@ class Stage1Result:
             and not self.errors
             and all(f["validation"] != "error" for f in self.files)
         )
+
+
+@dataclass
+class MastRepairResult:
+    host: str
+    mission: str
+    verified_id: str
+    removed_observations: int = 0
+    removed_files: int = 0
+    quarantined_files: list[str] = field(default_factory=list)
+    manifest_rows: int = 0
 
 
 # --- Helpers ---------------------------------------------------------
@@ -263,67 +281,33 @@ def _register_nasa_table(session, table: Table, info: QueryInfo) -> dict[str, in
     return star_ids
 
 
-_MISSION_NUMBER = re.compile(r"^(?:TIC|KIC|EPIC)?\s*(\d+)$", re.IGNORECASE)
+_MISSION_NUMBER = re.compile(r"^(?:(TIC|KIC|EPIC|KPLR)\s*)?(\d+)$", re.IGNORECASE)
 
 
-def _mission_number(target_name: str | None) -> str | None:
-    """'150428135' and 'TIC 150428135' -> '150428135'. Other names are not parsed."""
+def _mission_number(target_name: str | None, catalog: str | None = None) -> str | None:
+    """Normalize catalog numbers, including MAST's zero-padded kplr target names."""
     if not target_name:
         return None
     match = _MISSION_NUMBER.match(target_name.strip())
-    return match.group(1) if match else None
+    if match is None:
+        return None
+    prefix = (match.group(1) or "").upper()
+    prefix = "KIC" if prefix == "KPLR" else prefix
+    if catalog and prefix and prefix != catalog.upper():
+        return None
+    return str(int(match.group(2)))
 
 
-def _link_mission_identifier(
-    session,
-    *,
-    star_id: int,
-    mission: str,
-    target_name: str | None,
-    obs_ra: float | None,
-    obs_dec: float | None,
-    star_ra: float | None,
-    star_dec: float | None,
-    radius_arcsec: float,
-    result: Stage1Result,
-) -> None:
-    """Link target_name's TIC/KIC/EPIC ID to a star only when coordinates match.
-
-    The identifier alone is insufficient; coordinates confirm the match.
-    """
-    catalog = MISSION_ID_CATALOG.get(mission.upper())
-    number = _mission_number(target_name)
-    if catalog is None or number is None:
-        return
-    target_name = number
-    if None in (obs_ra, obs_dec, star_ra, star_dec):
-        result.warnings.append(f"{catalog} {target_name}: coordinates unavailable; no link created")
-        return
-
-    separation = _separation_arcsec(star_ra, star_dec, obs_ra, obs_dec)
-    if separation > radius_arcsec:
-        result.warnings.append(
-            f'{catalog} {target_name}: MAST coordinates differ by {separation:.1f}", '
-            f'no link created (tolerance {radius_arcsec}")'
+def _mast_rejection_summaries(rejections: dict[tuple[str, str], list[float | None]]) -> list[str]:
+    """Summarize repeated MAST rejections once per target and reason."""
+    summaries = []
+    for (target, reason), separations in sorted(rejections.items()):
+        measured = [value for value in separations if value is not None]
+        detail = f"; closest separation {min(measured):.1f} arcsec" if measured else ""
+        summaries.append(
+            f"{target}: skipped {len(separations)} MAST observations: {reason}{detail}"
         )
-        return
-    try:
-        added = repo.link_external_id(
-            session,
-            star_id,
-            catalog,
-            target_name,
-            method="mast_target",
-            confidence="high",
-            separation_arcsec=separation,
-            source_archive=MAST_SOURCE,
-            retrieved_at=utc_now(),
-        )
-    except repo.IdentityConflictError as exc:
-        result.warnings.append(str(exc))
-        return
-    if added:
-        result.linked_identifiers.append(f"{catalog} {target_name}")
+    return summaries
 
 
 # --- Pipeline steps -------------------------------------------------------------------
@@ -380,11 +364,89 @@ def _step_mast_observations(
         raise NoDataError(f"MAST found no observations of {host} in mission {mission}.")
 
     rows = mast.observation_rows(observations)
+    catalog = MISSION_ID_CATALOG.get(mission.upper())
+    if catalog is None:
+        raise PipelineError(f"No mission ID catalog configured for {mission}.")
+
     with connect(settings.paths.db_path) as session:
         star_ra, star_dec = repo.get_star_coords(session, result.star_id)
-        for row in rows:
-            if row["archive_id"] is None:
+        if star_ra is None or star_dec is None:
+            raise NoDataError(f"{host} has no coordinates for MAST cross-matching.")
+
+        known_ids = set(
+            session.scalars(
+                select(ExternalId.external_id).where(
+                    ExternalId.star_id == result.star_id,
+                    ExternalId.catalog_name == catalog,
+                )
+            )
+        )
+        if len(known_ids) > 1:
+            raise PipelineError(
+                f"{host} has conflicting {catalog} identifiers: {sorted(known_ids)}"
+            )
+
+        candidates = []
+        rejections: dict[tuple[str, str], list[float | None]] = defaultdict(list)
+        for index, row in enumerate(rows):
+            target = row["target_name"] or "<missing target>"
+            number = _mission_number(target, catalog)
+            if row["archive_id"] is None or number is None:
+                rejections[(target, f"missing {catalog} ID or observation ID")].append(None)
                 continue
+            coords = (row["ra"], row["dec"])
+            if any(value is None or not math.isfinite(value) for value in coords):
+                rejections[(f"{catalog} {number}", "coordinates unavailable")].append(None)
+                continue
+            separation = _separation_arcsec(star_ra, star_dec, *coords)
+            if separation > settings.match_radius_arcsec:
+                rejections[
+                    (
+                        f"{catalog} {number}",
+                        f"outside {settings.match_radius_arcsec:g} arcsec limit",
+                    )
+                ].append(separation)
+                continue
+            candidates.append((index, row, number, separation))
+
+        if not candidates:
+            result.skipped_mast = _mast_rejection_summaries(rejections)
+            result.n_skipped_mast = sum(map(len, rejections.values()))
+            raise NoDataError(f"No coordinate-verified {catalog} observations for {host}.")
+
+        confirmed_id = (
+            next(iter(known_ids)) if known_ids else min(candidates, key=lambda x: x[3])[2]
+        )
+        selected = []
+        for candidate in candidates:
+            if candidate[2] != confirmed_id:
+                rejections[
+                    (f"{catalog} {candidate[2]}", f"not confirmed {catalog} {confirmed_id}")
+                ].append(candidate[3])
+                continue
+            selected.append(candidate)
+        if not selected:
+            result.skipped_mast = _mast_rejection_summaries(rejections)
+            result.n_skipped_mast = sum(map(len, rejections.values()))
+            raise NoDataError(f"No MAST observations match confirmed {catalog} {confirmed_id}.")
+
+        added = repo.link_external_id(
+            session,
+            result.star_id,
+            catalog,
+            confirmed_id,
+            method="mast_target",
+            confidence="high",
+            separation_arcsec=min(item[3] for item in selected),
+            source_archive=MAST_SOURCE,
+            retrieved_at=utc_now(),
+        )
+        if added:
+            result.linked_identifiers.append(f"{catalog} {confirmed_id}")
+        result.verified_mission_catalog = catalog
+        result.verified_mission_id = confirmed_id
+
+        for _, row, _, _ in selected:
             obs_type = row["observation_type"]
             observation_id = repo.upsert_observation(
                 session,
@@ -401,20 +463,15 @@ def _step_mast_observations(
                 exptime_s=row["exptime_s"],
             )
             result.observation_ids[row["archive_id"]] = observation_id
-            _link_mission_identifier(
-                session,
-                star_id=result.star_id,
-                mission=row["mission"] or mission,
-                target_name=row["target_name"],
-                obs_ra=row["ra"],
-                obs_dec=row["dec"],
-                star_ra=star_ra,
-                star_dec=star_dec,
-                radius_arcsec=settings.match_radius_arcsec,
-                result=result,
-            )
-    log.info("MAST: %d observations, %d registered", len(rows), len(result.observation_ids))
-    return observations
+    result.skipped_mast = _mast_rejection_summaries(rejections)
+    result.n_skipped_mast = sum(map(len, rejections.values()))
+    log.info(
+        "MAST: %d observations, %d verified and registered, %d skipped",
+        len(rows),
+        len(result.observation_ids),
+        result.n_skipped_mast,
+    )
+    return observations[[item[0] for item in selected]]
 
 
 def _step_download(
@@ -434,6 +491,14 @@ def _step_download(
         max_products=max_products,
         settings=settings,
     )
+    allowed_observations = set(result.observation_ids)
+    products = products[
+        [
+            index
+            for index, product in enumerate(products)
+            if cell_str(product, "obsID") in allowed_observations
+        ]
+    ]
     if len(products) == 0:
         raise NoDataError(
             f"No science FITS light curves for {host} "
@@ -465,6 +530,130 @@ def _step_download(
     return products, downloaded
 
 
+def _fits_mission_id(path: Path, mission: str) -> str | None:
+    """Read the mission identifier from the primary FITS header."""
+    headers = {
+        "TESS": ("TICID",),
+        "KEPLER": ("KEPLERID",),
+        "K2": ("EPICID", "KEPLERID"),
+    }
+    catalog = MISSION_ID_CATALOG[mission.upper()]
+    primary = fits.getheader(path, 0)
+    for key in headers[mission.upper()]:
+        value = primary.get(key)
+        if value is not None:
+            return _mission_number(str(value), catalog)
+    return None
+
+
+def _quarantine_file(path: Path, paths: ProjectPaths, mission: str, host: str) -> Path:
+    """Move a rejected download outside the target's raw-data directory."""
+    folder = paths.raw / "_rejected" / safe_name(mission) / safe_name(host)
+    folder.mkdir(parents=True, exist_ok=True)
+    destination = folder / path.name
+    suffix = 1
+    while destination.exists():
+        destination = folder / f"{path.stem}_{suffix}{path.suffix}"
+        suffix += 1
+    path.rename(destination)
+    return destination
+
+
+def repair_stored_mast_links(paths: ProjectPaths, host: str, mission: str) -> MastRepairResult:
+    """Remove stored MAST links that disagree with the star's verified mission ID."""
+    catalog = MISSION_ID_CATALOG.get(mission.upper())
+    if catalog is None:
+        raise PipelineError(f"No mission ID catalog configured for {mission}.")
+    moved: list[tuple[Path, Path]] = []
+    try:
+        with connect(paths.db_path) as session:
+            star_id = session.scalar(
+                select(ExternalId.star_id).where(
+                    ExternalId.catalog_name == NASA_CATALOG,
+                    ExternalId.external_id == host,
+                )
+            )
+            if star_id is None:
+                raise NoDataError(f"No cataloged star named {host}.")
+            verified_ids = set(
+                session.scalars(
+                    select(ExternalId.external_id).where(
+                        ExternalId.star_id == star_id,
+                        ExternalId.catalog_name == catalog,
+                    )
+                )
+            )
+            if len(verified_ids) != 1:
+                raise PipelineError(
+                    f"Expected one verified {catalog} ID for {host}; found {sorted(verified_ids)}."
+                )
+            verified_id = next(iter(verified_ids))
+            summary = MastRepairResult(host=host, mission=mission, verified_id=verified_id)
+            observations = session.scalars(
+                select(Observation).where(
+                    Observation.star_id == star_id,
+                    Observation.archive == MAST_SOURCE,
+                    Observation.mission == mission,
+                )
+            ).all()
+            stale = [
+                observation
+                for observation in observations
+                if _mission_number(observation.target_name, catalog) != verified_id
+            ]
+            stale_ids = {observation.observation_id for observation in stale}
+            files = session.scalars(
+                select(FileRecord)
+                .join(Observation, Observation.observation_id == FileRecord.observation_id)
+                .where(
+                    Observation.star_id == star_id,
+                    Observation.archive == MAST_SOURCE,
+                    Observation.mission == mission,
+                )
+            ).all()
+            invalid_files = []
+            for record in files:
+                source = paths.absolute(record.file_path)
+                if record.observation_id in stale_ids or (
+                    source.exists() and _fits_mission_id(source, mission) != verified_id
+                ):
+                    invalid_files.append(record)
+
+            target_dir = paths.raw_dir(mission, host).resolve()
+            for record in invalid_files:
+                source = paths.absolute(record.file_path)
+                if source.exists() and source.resolve().is_relative_to(target_dir):
+                    destination = _quarantine_file(source, paths, mission, host)
+                    moved.append((source, destination))
+                    summary.quarantined_files.append(paths.relative(destination))
+                session.delete(record)
+            session.flush()
+            if stale_ids:
+                session.execute(
+                    delete(ParameterMeasurement).where(
+                        ParameterMeasurement.entity_type == "observation",
+                        ParameterMeasurement.entity_id.in_(stale_ids),
+                    )
+                )
+            for observation in stale:
+                session.delete(observation)
+            summary.removed_observations = len(stale)
+            summary.removed_files = len(invalid_files)
+    except Exception:
+        for source, destination in reversed(moved):
+            destination.rename(source)
+        raise
+
+    with connect(paths.db_path) as session:
+        summary.manifest_rows = export_manifest(session, paths.manifest_path)
+    if summary.removed_observations or summary.removed_files:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        report = paths.reports / f"mast_repair_{stamp}.json"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(asdict(summary), indent=2), encoding="utf-8")
+    return summary
+
+
 def _step_inspect_and_register(
     clients: ArchiveClients,
     settings: Settings,
@@ -483,6 +672,16 @@ def _step_inspect_and_register(
         path = dest / name
         if not path.exists():
             result.errors.append(f"File missing after download: {name}")
+            continue
+
+        fits_id = _fits_mission_id(path, mission)
+        if fits_id != result.verified_mission_id:
+            quarantined = _quarantine_file(path, paths, mission, host)
+            result.errors.append(
+                f"{name}: FITS {result.verified_mission_catalog} ID {fits_id or 'missing'} "
+                f"does not match verified ID {result.verified_mission_id}; "
+                f"moved to {paths.relative(quarantined)}"
+            )
             continue
 
         log.info("Step 4/7: validate FITS %s", name)
@@ -532,6 +731,10 @@ def _step_inspect_and_register(
                 "time_start_jd": check.time_start_jd,
                 "time_end_jd": check.time_end_jd,
                 "n_cadences": check.n_cadences,
+                "n_quality_flagged": check.n_quality_flagged,
+                "n_nan_time": check.n_nan_time,
+                "n_nan_flux": check.n_nan_flux,
+                "n_clean_cadences": check.n_clean_cadences,
             }
         )
         if check.status == "error":
@@ -691,6 +894,12 @@ def run_stage1(
 
     _step_nasa(clients, settings, host, planet_limit, result)
     observations = _step_mast_observations(clients, settings, host, mission, result)
+    repair = repair_stored_mast_links(paths, host, mission)
+    if repair.removed_observations or repair.removed_files:
+        result.warnings.append(
+            f"Corrected {repair.removed_observations} stale MAST observations and "
+            f"{repair.removed_files} file links for {host}."
+        )
     products, downloaded = _step_download(
         clients, settings, host, mission, observations, max_products, result
     )
@@ -707,12 +916,14 @@ def format_summary(result: Stage1Result) -> str:
     lines = [
         f"Target: {result.host} | mission: {result.mission} | star_id: {result.star_id}",
         f"Planets in database for star: {result.n_planets}",
-        f"MAST observations: {len(result.observation_ids)} | ESO: {result.eso_observations}",
+        f"MAST observations: {len(result.observation_ids)} verified, "
+        f"{result.n_skipped_mast} skipped | ESO: {result.eso_observations}",
     ]
     for f in result.files:
         lines.append(
             f"File {f['product_filename']}: {f['status']}, validation={f['validation']}, "
-            f"cadences={f['n_cadences']}, sha256={f['sha256'][:16]}…"
+            f"cadences={f['n_cadences']}, clean={f.get('n_clean_cadences', 0)}, "
+            f"quality-flagged={f.get('n_quality_flagged', 0)}, sha256={f['sha256'][:16]}…"
         )
     if result.linked_identifiers:
         lines.append("New ID links: " + ", ".join(result.linked_identifiers))

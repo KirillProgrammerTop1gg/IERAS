@@ -2,6 +2,7 @@
 
 import hashlib
 
+import numpy as np
 from astropy.io import fits
 
 from src.utils.fits_utils import (
@@ -77,7 +78,33 @@ def test_partial_nan_flux_is_warning_with_count(tmp_path):
     check = inspect_lightcurve(path)
     assert check.status == "warning"
     assert check.n_nan_flux == 200
-    assert any("200" in w for w in check.warnings)
+    assert check.n_unflagged_nan_flux == 198
+    assert any("198" in w for w in check.warnings)
+
+
+def test_quality_flagged_missing_samples_are_counted_without_warning(tmp_path):
+    path = make_tess_like_lc(tmp_path / "flagged.fits")
+    with fits.open(path, mode="update") as hdul:
+        hdul[1].data["TIME"][:5] = np.nan
+        hdul[1].data["PDCSAP_FLUX"][:10] = np.nan
+
+    check = inspect_lightcurve(path)
+    assert check.status == "ok"
+    assert check.n_nan_time == 5
+    assert check.n_nan_flux == 10
+    assert check.n_unflagged_nan_time == 0
+    assert check.n_unflagged_nan_flux == 0
+    assert check.n_clean_cadences == 1985
+
+
+def test_unflagged_missing_time_is_warning(tmp_path):
+    path = make_tess_like_lc(tmp_path / "unflagged.fits")
+    with fits.open(path, mode="update") as hdul:
+        hdul[1].data["TIME"][20] = np.nan
+
+    check = inspect_lightcurve(path)
+    assert check.status == "warning"
+    assert check.n_unflagged_nan_time == 1
 
 
 def test_non_monotonic_time_is_warning(tmp_path):
@@ -105,6 +132,18 @@ def test_kepler_reference_epoch_is_accepted(tmp_path):
     check = inspect_lightcurve(path)
     assert check.mission == "KEPLER"
     assert not any("BJDREFI" in w for w in check.warnings)
+
+
+def test_kepler_sap_quality_flags_are_read(tmp_path):
+    path = make_tess_like_lc(tmp_path / "kepler_flags.fits", telescope="Kepler", bjdrefi=2454833)
+    with fits.open(path, mode="update") as hdul:
+        hdul[1].columns.change_name("QUALITY", "SAP_QUALITY")
+        hdul[1].data["PDCSAP_FLUX"][:10] = np.nan
+    check = inspect_lightcurve(path)
+    assert check.quality_column == "SAP_QUALITY"
+    assert check.n_quality_flagged == 15
+    assert check.n_unflagged_nan_flux == 0
+    assert check.status == "ok"
 
 
 def test_read_time_reference_mjdref_fallback():

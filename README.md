@@ -21,7 +21,7 @@ Future stages may use radial velocities, transmission spectra, thermal phase cur
 
 ## Current architecture
 
-At this stage, `src/data_collection/` retrieves data and runs the pipeline, `src/utils/` checks FITS files, units, and paths, and `src/database/` uses SQLAlchemy ORM models and sessions to store metadata and provenance in SQLite. Raw files are saved under `data/raw/` with SHA-256 checksums. Tests live in `tests/`, and archive settings are in `configs/archives.toml`.
+At this stage, `src/data_collection/` retrieves data and runs the pipeline, `src/utils/` checks FITS files, units, and paths, and `src/database/` uses SQLAlchemy ORM models and sessions to store metadata and provenance in SQLite. MAST observations are coordinate-verified before storage or product selection, and FITS mission IDs are checked before file registration. Raw files are saved under `data/raw/` with SHA-256 checksums; rejected files are kept under `data/raw/_rejected/`. Tests live in `tests/`, and archive settings are in `configs/archives.toml`.
 
 ```text
 Open archives → collection and matching → FITS validation → SQLite + files + manifest
@@ -35,17 +35,29 @@ An experimental BLS transit-search prototype is available in `ieras_transit_sear
 
 ## Quick start
 
-Create a Python 3.11+ virtual environment in the repository root, install the dependencies, and copy `.env.example` to `.env` if local settings are needed. Then run:
+For a new checkout, create a Python 3.13 environment with `uv`, install dependencies from `requirements.txt`, and copy `.env.example` to `.env` if local settings are needed. This project's `pyproject.toml` configures tools but does not list runtime dependencies, so `uv sync` alone does not install the scientific stack.
 
 ```bash
-python -m pip install -r requirements.txt
-python -m src.database.maintenance init
-python -m pytest
-python -m src.data_collection.access_check
-python -m src.data_collection.pipeline --host TOI-700 --mission TESS
+uv venv --python 3.13 .venv
+uv pip install --python .venv/bin/python -r requirements.txt
+./.venv/bin/python -m src.database.maintenance init
+./.venv/bin/python -m pytest
+./.venv/bin/python -m src.data_collection.access_check
+./.venv/bin/python -m src.data_collection.pipeline --host TOI-700 --mission TESS
 ```
 
 The last two commands contact external archives. The [stage 1 data foundation report](reports/stage-1-data-foundation.md) covers Windows setup, the database, and current limitations. Run live archive tests separately with `python -m pytest -m network`.
+
+## Notebook workflow
+
+Install a Jupyter kernel into the project environment and launch Jupyter from the repository root:
+
+```bash
+./.venv/bin/python -m ipykernel install --prefix .venv --name ieras --display-name IERAS
+./.venv/bin/python -m jupyter lab
+```
+
+Select the **IERAS** kernel and check `sys.executable` in the first cell; it should point to this project's `.venv/bin/python`. Start with [FITS, units, and time](notebooks/01_fits_units_time.ipynb) or [database exploration](notebooks/02_database_exploration.ipynb). The latter uses `src.database.db.connect` and SQLAlchemy models to read the SQLite catalog. Keep reusable processing in `src/` and tests in `tests/`; use notebooks for exploration and plots. The database holds metadata and paths, while downloaded FITS files stay in `data/raw/`.
 
 ## Roadmap
 

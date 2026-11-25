@@ -18,6 +18,7 @@ from astropy.io import fits
 
 TIME_COLUMN = "TIME"
 QUALITY_COLUMN = "QUALITY"
+QUALITY_CANDIDATES = (QUALITY_COLUMN, "SAP_QUALITY")
 FLUX_CANDIDATES = ("PDCSAP_FLUX", "SAP_FLUX")
 ERROR_FOR_FLUX = {"PDCSAP_FLUX": "PDCSAP_FLUX_ERR", "SAP_FLUX": "SAP_FLUX_ERR"}
 
@@ -73,6 +74,7 @@ class LightCurveCheck:
     flux_column: str | None = None
     error_column: str | None = None
     quality_column_present: bool = False
+    quality_column: str | None = None
     time_min: float | None = None
     time_max: float | None = None
     time_start_jd: float | None = None
@@ -80,6 +82,9 @@ class LightCurveCheck:
     time_monotonic: bool | None = None
     n_nan_time: int = 0
     n_nan_flux: int = 0
+    n_unflagged_nan_time: int = 0
+    n_unflagged_nan_flux: int = 0
+    n_clean_cadences: int = 0
     n_nan_error: int = 0
     n_quality_flagged: int = 0
     errors: list[str] = field(default_factory=list)
@@ -239,11 +244,6 @@ def inspect_lightcurve(path: str | Path) -> LightCurveCheck:
         result.time_monotonic = bool(np.all(np.diff(finite_time) >= 0))
         if not result.time_monotonic:
             result.warnings.append("TIME values are not monotonic; rows may be out of order.")
-        if result.n_nan_time:
-            result.warnings.append(
-                f"Rows with NaN in TIME: {result.n_nan_time} of {result.n_cadences}."
-            )
-
         # Prefer systematics-corrected PDCSAP flux, then SAP.
         flux_name = next((c for c in FLUX_CANDIDATES if c in columns_upper), None)
         if flux_name is None:
@@ -254,11 +254,6 @@ def inspect_lightcurve(path: str | Path) -> LightCurveCheck:
             result.n_nan_flux = int(np.count_nonzero(~np.isfinite(flux)))
             if result.n_nan_flux == result.n_cadences:
                 result.errors.append(f"Column {result.flux_column} contains only NaN values.")
-            elif result.n_nan_flux:
-                pct = 100.0 * result.n_nan_flux / result.n_cadences
-                result.warnings.append(
-                    f"NaN in {result.flux_column}: {result.n_nan_flux} ({pct:.1f}%)."
-                )
 
             err_key = ERROR_FOR_FLUX[flux_name]
             if err_key in columns_upper:
@@ -269,12 +264,37 @@ def inspect_lightcurve(path: str | Path) -> LightCurveCheck:
                 result.warnings.append(f"Error column {err_key} is missing for {flux_name}.")
 
         # Count quality flags without removing data; nonzero flags are not errors.
-        if QUALITY_COLUMN in columns_upper:
+        quality_name = next((c for c in QUALITY_CANDIDATES if c in columns_upper), None)
+        if quality_name is not None:
             result.quality_column_present = True
-            quality = np.asarray(data[columns_upper[QUALITY_COLUMN]])
+            result.quality_column = columns_upper[quality_name]
+            quality = np.asarray(data[result.quality_column])
             result.n_quality_flagged = int(np.count_nonzero(quality))
+            flagged = quality != 0
         else:
-            result.warnings.append("QUALITY column is missing: quality flags were not checked.")
+            result.warnings.append(
+                "QUALITY/SAP_QUALITY column is missing: quality flags were not checked."
+            )
+            flagged = np.zeros(result.n_cadences, dtype=bool)
+
+        finite_time_mask = np.isfinite(time)
+        result.n_unflagged_nan_time = int(np.count_nonzero(~finite_time_mask & ~flagged))
+        if result.n_unflagged_nan_time:
+            result.warnings.append(
+                f"Rows with non-finite TIME and QUALITY=0: {result.n_unflagged_nan_time} "
+                f"of {result.n_cadences}."
+            )
+        if result.flux_column:
+            finite_flux_mask = np.isfinite(flux)
+            result.n_unflagged_nan_flux = int(np.count_nonzero(~finite_flux_mask & ~flagged))
+            result.n_clean_cadences = int(
+                np.count_nonzero(finite_time_mask & finite_flux_mask & ~flagged)
+            )
+            if result.n_unflagged_nan_flux and result.n_nan_flux != result.n_cadences:
+                result.warnings.append(
+                    f"Non-finite {result.flux_column} with QUALITY=0: "
+                    f"{result.n_unflagged_nan_flux} of {result.n_cadences}."
+                )
 
     return result
 
@@ -295,8 +315,9 @@ def format_report(check: LightCurveCheck) -> str:
         )
     if check.flux_column:
         lines.append(
-            f"Flux: {check.flux_column} (NaN: {check.n_nan_flux}) | "
-            f"errors: {check.error_column or '—'} | QUALITY flags != 0: {check.n_quality_flagged}"
+            f"Flux: {check.flux_column} (non-finite: {check.n_nan_flux}) | "
+            f"errors: {check.error_column or '—'} | QUALITY flags != 0: "
+            f"{check.n_quality_flagged} | clean cadences: {check.n_clean_cadences}"
         )
     lines.append(f"Status: {check.status}")
     lines += [f"  error: {e}" for e in check.errors]

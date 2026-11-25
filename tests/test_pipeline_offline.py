@@ -8,15 +8,17 @@ import os
 import stat
 
 import pytest
+from astropy.table import Table, vstack
 from sqlalchemy import select
 
 from src.data_collection import pipeline as pl
 from src.database import repository as repo
 from src.database.db import connect
+from src.database.maintenance import main as maintenance_main
 from src.database.manifest import verify_files
-from src.database.schema import ExternalId, ParameterMeasurement, Planet
+from src.database.schema import ExternalId, FileRecord, Observation, ParameterMeasurement, Planet
 from src.utils.hashing import sha256_file
-from tests.fakes import LC_NAME, make_clients, make_tess_like_lc
+from tests.fakes import LC_NAME, TIC_ID, make_clients, make_tess_like_lc
 
 
 def _run(settings, clients, **kwargs):
@@ -206,11 +208,148 @@ def test_download_failure_is_reported_not_registered(settings, lc_fixture):
     assert _counts(settings)["files"] == 0
 
 
-def test_mismatched_coordinates_do_not_link_mission_id(settings, lc_fixture):
+def test_mismatched_coordinates_stop_before_registration(settings, lc_fixture):
     clients = make_clients(lc_fixture, mast_ra=10.0, mast_dec=10.0)
+    with pytest.raises(pl.NoDataError, match="coordinate-verified TIC"):
+        _run(settings, clients)
+    assert _counts(settings)["observations"] == 0
+    assert _counts(settings)["files"] == 0
+
+
+@pytest.mark.parametrize(
+    ("target", "catalog", "expected"),
+    [
+        ("kplr009002278", "KIC", "9002278"),
+        ("KPLR009002278", "KIC", "9002278"),
+        ("KIC 009002278", "KIC", "9002278"),
+        ("9002278", "KIC", "9002278"),
+        ("kplr009002278", "TIC", None),
+        ("TIC 9002278", "KIC", None),
+        ("Kepler-62", "KIC", None),
+    ],
+)
+def test_mission_number_normalizes_mast_kepler_names(target, catalog, expected):
+    assert pl._mission_number(target, catalog) == expected
+
+
+def test_kepler_prefixed_targets_are_verified_before_registration(settings, lc_fixture):
+    clients = make_clients(lc_fixture)
+    result = pl.Stage1Result(host="TOI-700", mission="Kepler")
+    pl.init_db(settings.paths.db_path)
+    pl._step_nasa(clients, settings, "TOI-700", 20, result)
+    original_search = clients.search_mast
+
+    def kepler_search(target, mission):
+        table = original_search(target, mission)
+        table["target_name"] = ["kplr009002278", "kplr009002279"]
+        table["s_ra"][1] = 10.0
+        return table
+
+    clients.search_mast = kepler_search
+    selected = pl._step_mast_observations(clients, settings, "TOI-700", "Kepler", result)
+    assert len(selected) == 1
+    assert result.verified_mission_id == "9002278"
+    assert result.n_skipped_mast == 1
+    assert _counts(settings)["observations"] == 1
+
+
+def test_mast_filters_wrong_tic_before_product_selection(settings, lc_fixture):
+    clients = make_clients(lc_fixture)
+    original_search = clients.search_mast
+    seen_observations = []
+
+    def mixed_search(target, mission):
+        valid = original_search(target, mission)
+        wrong = valid[:1].copy()
+        wrong["obsid"] = [2001]
+        wrong["target_name"] = ["150437899"]
+        wrong["s_ra"] = [97.5125465]
+        wrong["s_dec"] = [-65.5682397]
+        return vstack([wrong, wrong, valid])
+
+    def list_products(observations, **kwargs):
+        seen_observations.extend(str(value) for value in observations["obsid"])
+        return Table(
+            {
+                "obsID": [observations["obsid"][0]],
+                "productFilename": [LC_NAME],
+                "productType": ["SCIENCE"],
+                "productSubGroupDescription": ["LC"],
+                "dataURI": [f"mast:TESS/product/{LC_NAME}"],
+            }
+        )
+
+    clients.search_mast = mixed_search
+    clients.list_products = list_products
     result = _run(settings, clients)
-    assert not any(i.startswith("TIC") for i in result.linked_identifiers)
-    assert any("no link created" in w for w in result.warnings)
+
+    assert seen_observations == ["1001", "1002"]
+    assert result.verified_mission_id == TIC_ID
+    assert set(result.observation_ids) == {"1001", "1002"}
+    assert _counts(settings)["observations"] == 2
+    assert len([w for w in result.skipped_mast if "TIC 150437899" in w]) == 1
+    assert "skipped 2 MAST observations" in result.skipped_mast[0]
+    assert result.n_skipped_mast == 2
+    assert not result.warnings
+    assert result.ok
+
+
+def test_wrong_fits_tic_is_quarantined_before_registration(settings, lc_fixture):
+    wrong = make_tess_like_lc(lc_fixture.parent / "wrong_tic.fits", tic=150437899)
+    result = _run(settings, make_clients(wrong))
+
+    assert not result.ok
+    assert result.files == []
+    assert result.manifest_rows == 0
+    assert _counts(settings)["files"] == 0
+    assert any("FITS TIC ID 150437899" in error for error in result.errors)
+    assert not (settings.paths.raw_dir("TESS", "TOI-700") / LC_NAME).exists()
+    rejected = settings.paths.raw / "_rejected" / "TESS" / "TOI-700" / LC_NAME
+    assert rejected.exists()
+
+
+def test_repair_removes_old_wrong_mast_link_and_preserves_valid_file(settings, lc_fixture):
+    result = _run(settings, make_clients(lc_fixture))
+    wrong = settings.paths.raw_dir("TESS", "TOI-700") / "wrong_tic.fits"
+    make_tess_like_lc(wrong, tic=150437899)
+    with connect(settings.paths.db_path) as session:
+        observation_id = repo.upsert_observation(
+            session,
+            star_id=result.star_id,
+            archive="MAST",
+            archive_id="bad-obs",
+            mission="TESS",
+            target_name="150437899",
+        )
+        repo.upsert_file(
+            session,
+            observation_id=observation_id,
+            file_path=settings.paths.relative(wrong),
+            file_format="fits",
+            file_size=wrong.stat().st_size,
+            sha256=sha256_file(wrong),
+            product_filename=wrong.name,
+            product_type="SCIENCE",
+            product_subgroup="LC",
+            source_uri=None,
+            downloaded_at=None,
+            validation_status="ok",
+            validation_notes=None,
+        )
+
+    repair = pl.repair_stored_mast_links(settings.paths, "TOI-700", "TESS")
+    assert repair.removed_observations == 1
+    assert repair.removed_files == 1
+    assert repair.manifest_rows == 1
+    assert not wrong.exists()
+    assert (settings.paths.raw / "_rejected" / "TESS" / "TOI-700" / wrong.name).exists()
+    assert _counts(settings)["observations"] == 2
+    assert _counts(settings)["files"] == 1
+    assert settings.paths.absolute(result.files[0]["file_path"]).exists()
+    assert "wrong_tic.fits" not in settings.paths.manifest_path.read_text()
+    again = pl.repair_stored_mast_links(settings.paths, "TOI-700", "TESS")
+    assert again.removed_observations == 0
+    assert again.removed_files == 0
 
 
 def test_manifest_and_verification_after_run(settings, lc_fixture):
@@ -220,6 +359,34 @@ def test_manifest_and_verification_after_run(settings, lc_fixture):
     with connect(settings.paths.db_path) as session:
         checks = verify_files(session, settings.paths)
     assert [c.status for c in checks] == ["ok"]
+
+
+def test_revalidate_refreshes_registered_fits_status(settings, lc_fixture):
+    _run(settings, make_clients(lc_fixture))
+    with connect(settings.paths.db_path) as session:
+        record = session.scalar(select(FileRecord))
+        record.validation_status = "warning"
+        record.validation_notes = "Old inspection result"
+
+    assert maintenance_main(["revalidate", "--root", str(settings.paths.root)]) == 0
+    with connect(settings.paths.db_path) as session:
+        record = session.scalar(select(FileRecord))
+        assert record.validation_status == "ok"
+        assert record.validation_notes is None
+    assert ",ok" in settings.paths.manifest_path.read_text(encoding="utf-8")
+
+
+def test_revalidate_refuses_mismatched_fits_id(settings, lc_fixture):
+    _run(settings, make_clients(lc_fixture))
+    with connect(settings.paths.db_path) as session:
+        record = session.scalar(select(FileRecord))
+        observation = session.get(Observation, record.observation_id)
+        observation.target_name = "TIC 150437899"
+        record.validation_status = "warning"
+
+    assert maintenance_main(["revalidate", "--root", str(settings.paths.root)]) == 1
+    with connect(settings.paths.db_path) as session:
+        assert session.scalar(select(FileRecord)).validation_status == "warning"
 
 
 def test_run_report_is_written(settings, lc_fixture):
