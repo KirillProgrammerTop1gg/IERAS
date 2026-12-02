@@ -4,7 +4,7 @@
 
 **IERAS** is a research project for finding and studying exoplanets using open astronomical observations. Its goal is to combine reproducible data processing, astrophysical methods, and machine learning: from collecting observations to identifying candidates, estimating physical properties, and analyzing atmospheres when suitable spectra exist.
 
-The project is developed in stages. This repository currently implements the **data collection and cataloging foundation**. Detection, characterization, and atmospheric models are planned; the project does not yet claim scientific discoveries of new planets.
+The project is developed in stages. This repository implements data collection, cataloging, and preliminary transit detection. Physical characterization and atmospheric models are planned.
 
 ## Goals
 
@@ -26,12 +26,12 @@ At this stage, `src/data_collection/` retrieves data and runs the pipeline, `src
 ```text
 Open archives → collection and matching → FITS validation → SQLite + files + manifest
                                                         ↓
-                Future stages: detection → vetting → characterization → atmospheres
+                       BLS transit search → preliminary candidates in SQLite
 ```
 
 The current stack includes Python 3.11+, Astropy, Astroquery, Lightkurve, NumPy, SciPy, pandas, SQLAlchemy with SQLite, and pytest. PyTorch is installed separately for future models. Dependencies for the first stage are listed in `requirements.txt`.
 
-An experimental BLS transit-search prototype is available in `ieras_transit_search.py`. It can run on synthetic data with `python ieras_transit_search.py --selftest --no-plots`; its candidates require independent vetting and are not scientific discoveries.
+The iterative BLS search lives in `src/transit_search/`. The standalone `ieras_transit_search.py` entry point also supports the original cache workflow and synthetic runs.
 
 ## Quick start
 
@@ -47,6 +47,44 @@ uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
 The last two commands contact external archives. The [stage 1 data foundation report](reports/stage-1-data-foundation.md) covers Windows setup, the database, and current limitations. Run live archive tests separately with `python -m pytest -m network`.
+
+## Transit search
+
+Search for transit candidates around a host star using Kepler or TESS light curves.
+Use `--ingest` to collect and register FITS through the archive pipeline, or omit it to
+use registered files offline. For Kepler, ingestion selects long-cadence products
+and defaults to a limit of 18 files. Offline searches use registered long-cadence
+products when available. The search logs the baseline and period range. By
+default the upper period bound is the baseline divided by the minimum number of
+observed transits (three). The coarse BLS scan spaces frequencies according to the
+transit timing drift across the baseline. Promising peaks are refined with a
+denser grid on the original cadences before candidate vetting. The CLI defaults
+to up to four workers. Use `--jobs 1` for a serial run.
+
+```bash
+python -m src.transit_search --host Kepler-69 --mission Kepler --ingest
+python -m src.transit_search --host Kepler-69 --mission Kepler
+```
+
+From Python:
+
+```python
+from src.transit_search.service import search_transits
+
+result = search_transits("Kepler-69", mission="Kepler")
+for candidate in result.accepted:
+    print(candidate.candidate_id, candidate.fitted_period_days or candidate.period_days)
+```
+
+The search verifies input hashes, uses PDCSAP flux by default, keeps cadences with
+zero quality flags, and reads the BJD TDB time reference from FITS. Use
+`--flux-column SAP_FLUX` to choose SAP photometry. Each successful invocation
+records a separate run in `transit_search_runs`, including file IDs, paths, SHA-256
+hashes, and search settings. The `transit_candidates` table stores vetted peaks,
+their preliminary statuses and metrics, and joint-fit values when available.
+Periods and durations are in days, epochs in BJD TDB, and depths in ppm.
+Accepted signals require independent vetting before they can be considered confirmed
+planets.
 
 ## Notebook workflow
 
@@ -67,7 +105,7 @@ Select the **IERAS** kernel and check `sys.executable` in the first cell; it sho
 4. **Atmospheres and multimodal analysis:** process suitable spectra and jointly interpret available observations.
 5. **Scientific validation:** test on independent data, compare with published results, and release a reproducible catalog.
 
-**Status:** research and development; the first-stage infrastructure is implemented. **Current focus:** Kepler and TESS data for future exoplanet searches.
+**Status:** research and development. The ingestion pipeline and preliminary transit search support Kepler and TESS light curves.
 
 ## Language and contributions
 

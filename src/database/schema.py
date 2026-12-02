@@ -6,10 +6,10 @@ readable. Measurement identity uses the same SQLite expression index as stage 1.
 
 from __future__ import annotations
 
-from sqlalchemy import Float, ForeignKey, Index, Integer, Text, UniqueConstraint, func
+from sqlalchemy import JSON, Float, ForeignKey, Index, Integer, Text, UniqueConstraint, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class Base(DeclarativeBase):
@@ -151,3 +151,42 @@ Index(
     ParameterMeasurement.value,
     unique=True,
 )
+
+
+class TransitSearchRun(Base):
+    __tablename__ = "transit_search_runs"
+
+    run_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    star_id: Mapped[int] = mapped_column(ForeignKey("stars.star_id"), nullable=False, index=True)
+    mission: Mapped[str] = mapped_column(Text, nullable=False)
+    started_at: Mapped[str] = mapped_column(Text, nullable=False)
+    completed_at: Mapped[str] = mapped_column(Text, nullable=False)
+    algorithm: Mapped[str] = mapped_column(Text, nullable=False)
+    config: Mapped[dict] = mapped_column(JSON, nullable=False)
+    input_files: Mapped[list[dict]] = mapped_column(JSON, nullable=False)
+    outcome: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class TransitCandidate(Base):
+    __tablename__ = "transit_candidates"
+
+    candidate_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[int] = mapped_column(
+        ForeignKey("transit_search_runs.run_id"), nullable=False, index=True
+    )
+    iteration: Mapped[int] = mapped_column(Integer, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    period_days: Mapped[float] = mapped_column(Float, nullable=False)
+    epoch_bjd_tdb: Mapped[float] = mapped_column(Float, nullable=False)
+    duration_days: Mapped[float] = mapped_column(Float, nullable=False)
+    depth_ppm: Mapped[float] = mapped_column(Float, nullable=False)
+    snr: Mapped[float] = mapped_column(Float, nullable=False)
+    corrected_snr: Mapped[float | None] = mapped_column(Float)
+    sde: Mapped[float] = mapped_column(Float, nullable=False)
+    transit_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    reasons: Mapped[str] = mapped_column(Text, nullable=False)
+    warnings: Mapped[str] = mapped_column(Text, nullable=False)
+    fitted_period_days: Mapped[float | None] = mapped_column(Float)
+    fitted_epoch_bjd_tdb: Mapped[float | None] = mapped_column(Float)
+    fitted_duration_days: Mapped[float | None] = mapped_column(Float)
+    fitted_depth_ppm: Mapped[float | None] = mapped_column(Float)

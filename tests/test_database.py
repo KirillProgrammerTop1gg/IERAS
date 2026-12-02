@@ -50,7 +50,7 @@ def test_init_creates_all_tables_and_version(db):
     with connect(db) as session:
         names = set(inspect(session.bind).get_table_names())
     assert EXPECTED_TABLES <= names
-    assert schema_version(db) == 1
+    assert schema_version(db) == 2
 
 
 def test_init_is_idempotent_and_keeps_data(db):

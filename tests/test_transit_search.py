@@ -14,6 +14,17 @@ from ieras_transit_search import (
     refine,
     vet,
 )
+from src.transit_search.bls import frequency_grid
+
+
+def test_frequency_grid_covers_range_and_bounds_phase_drift():
+    baseline, duration, drift = 1460.0, 0.09, 0.60
+    periods = frequency_grid(1 / 486, 1, baseline, duration, drift, 3_000_000)
+    frequencies = 1 / periods
+
+    np.testing.assert_allclose(periods[[0, -1]], [486, 1])
+    assert np.max(np.diff(frequencies) * baseline * periods[:-1]) <= drift * duration
+    assert len(periods) < 200_000
 
 
 def test_five_to_one_residual_is_rejected():

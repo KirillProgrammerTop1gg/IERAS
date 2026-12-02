@@ -133,7 +133,7 @@ def read_time_reference(header: fits.Header) -> TimeReference:
     )
 
 
-def _find_lc_hdu(hdul: fits.HDUList) -> int | None:
+def find_lightcurve_hdu(hdul: fits.HDUList) -> int | None:
     """Find the light-curve HDU by EXTNAME, then by its TIME column."""
     for i, hdu in enumerate(hdul):
         if hdu.name.upper() == LC_EXTNAME and isinstance(hdu, fits.BinTableHDU):
@@ -184,7 +184,7 @@ def inspect_lightcurve(path: str | Path) -> LightCurveCheck:
             None,
         )
 
-        lc_index = _find_lc_hdu(hdul)
+        lc_index = find_lightcurve_hdu(hdul)
         if lc_index is None:
             result.errors.append(
                 "Light-curve table not found: no HDU with EXTNAME=LIGHTCURVE and a TIME column."
